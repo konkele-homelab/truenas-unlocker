@@ -6,7 +6,8 @@ import json
 import signal
 import time
 import ssl
-from websocket import create_connection
+import stat
+from websocket import create_connection, WebSocketTimeoutException
 
 #########################################
 # ENV VARIABLES
@@ -18,14 +19,32 @@ PASSWORD = os.getenv("TN_PASSWORD")
 API_KEY = os.getenv("TN_API_KEY")
 
 DATASET = os.getenv("TN_DATASET")
-PASSPHRASE = os.getenv("TN_PASSPHRASE")
 
-KEEPALIVE = int(os.getenv("TN_KEEPALIVE", "3600"))
+PASSPHRASE = os.getenv("TN_PASSPHRASE")
+PASSPHRASE_FILE = os.getenv("TN_PASSPHRASE_FILE")
+
 VERIFY_SSL = os.getenv("TN_VERIFY_SSL", "true").lower() == "true"
 DEBUG_ENABLED = os.getenv("TN_DEBUG", "false").lower() == "true"
 
-if PASSPHRASE is not None:
-    PASSPHRASE = PASSPHRASE.rstrip("\r\n")
+def load_keepalive():
+    value = os.getenv("TN_KEEPALIVE", "3600")
+
+    try:
+        value = int(value)
+    except ValueError:
+        raise Exception(
+            "TN_KEEPALIVE must be an integer"
+        )
+
+    if value < 0:
+        raise Exception(
+            "TN_KEEPALIVE cannot be negative"
+        )
+
+    return value
+
+
+KEEPALIVE = load_keepalive()
 
 #########################################
 # LOGGING HELPERS
@@ -37,6 +56,70 @@ def info(msg):
 def debug(msg):
     if DEBUG_ENABLED:
         print(f"[DEBUG] {msg}", flush=True)
+
+def sanitize(value):
+    if isinstance(value, dict):
+        return {
+            k: "***REDACTED***"
+            if any(
+                secret in k.lower()
+                for secret in ("passphrase", "password", "token", "secret")
+            )
+            else sanitize(v)
+            for k, v in value.items()
+        }
+
+    if isinstance(value, list):
+        return [sanitize(v) for v in value]
+
+    return value
+
+#########################################
+# PASSPHRASE LOADING
+#########################################
+
+def load_passphrase():
+    """
+    Load dataset passphrase from secret file or environment.
+
+    TN_PASSPHRASE_FILE takes precedence over TN_PASSPHRASE.
+    """
+
+    if PASSPHRASE_FILE:
+        try:
+            file_stat = os.stat(PASSPHRASE_FILE)
+            mode = file_stat.st_mode
+
+            if mode & (stat.S_IRWXG | stat.S_IRWXO):
+                debug(
+                    f"Warning: passphrase file {PASSPHRASE_FILE} "
+                    "permissions allow group or other access"
+                )
+
+            with open(PASSPHRASE_FILE, "r", encoding="utf-8") as f:
+                value = f.read()
+
+            value = value.rstrip("\r\n")
+
+            if not value:
+                raise Exception(
+                    f"Passphrase file {PASSPHRASE_FILE} is empty"
+                )
+
+            return value
+
+        except Exception as e:
+            raise Exception(
+                f"Unable to read passphrase file {PASSPHRASE_FILE}: {e}"
+            )
+
+    if PASSPHRASE:
+        return PASSPHRASE.rstrip("\r\n")
+
+    return None
+
+
+PASSPHRASE = load_passphrase()
 
 #########################################
 # VALIDATION
@@ -50,13 +133,16 @@ if not API_KEY and (not USERNAME or not PASSWORD):
     info("[!] Provide TN_API_KEY or TN_USERNAME/TN_PASSWORD")
     sys.exit(1)
 
+if API_KEY and (USERNAME or PASSWORD):
+    debug("TN_API_KEY supplied; username/password ignored")
+
 #########################################
 # GLOBAL STATE
 #########################################
 
 ws = None
 msg_id = 1
-unlocked = False
+relock_required = False
 
 #########################################
 # CONNECTION HELPERS
@@ -64,23 +150,36 @@ unlocked = False
 
 def connect():
     global ws
+    global msg_id
+
+    disconnect()
 
     debug("Opening websocket")
-
+    msg_id = 1
     sslopt = None
+
     if not VERIFY_SSL:
-        sslopt = {"cert_reqs": ssl.CERT_NONE}
+        sslopt = {
+            "cert_reqs": ssl.CERT_NONE
+        }
 
     try:
         ws = create_connection(
             f"wss://{HOST}/api/current",
-            sslopt=sslopt
+            sslopt=sslopt,
+            timeout=5
         )
 
         if API_KEY:
-            ws_call("auth.login_with_api_key", [API_KEY])
+            ws_call(
+                "auth.login_with_api_key",
+                [API_KEY]
+            )
         else:
-            ws_call("auth.login", [USERNAME, PASSWORD])
+            ws_call(
+                "auth.login",
+                [USERNAME, PASSWORD]
+            )
 
         debug("Authenticated")
 
@@ -115,18 +214,39 @@ def ws_call(method, params, timeout=30):
         "params": params
     }
 
-    debug(f"WS SEND → {method} {params}")
+    debug(f"WS SEND → {method} {sanitize(params)}")
     ws.send(json.dumps(payload))
 
     current_id = msg_id
     msg_id += 1
+
     start = time.time()
 
     while True:
-        if time.time() - start > timeout:
-            raise Exception(f"Timeout waiting for response to {method}")
+        remaining = timeout - (time.time() - start)
 
-        resp = json.loads(ws.recv())
+        if remaining <= 0:
+            raise Exception(
+                f"Timeout waiting for response to {method}"
+            )
+
+        try:
+            ws.settimeout(min(remaining, 5))
+
+            raw = ws.recv()
+            resp = json.loads(raw)
+
+        except WebSocketTimeoutException:
+            continue
+
+        except json.JSONDecodeError:
+            debug("Ignoring invalid JSON response")
+            continue
+
+        except Exception as e:
+            raise Exception(
+                f"Websocket failure during {method}: {e}"
+            )
 
         if "id" not in resp:
             continue
@@ -134,7 +254,7 @@ def ws_call(method, params, timeout=30):
         if resp["id"] == current_id:
             if "error" in resp:
                 raise Exception(resp["error"])
-            debug(f"WS RECV ← {method} result={resp.get('result')}")
+
             return resp.get("result")
 
 #########################################
@@ -174,10 +294,13 @@ def run_job(method, params):
     job = wait_for_job(result)
 
     debug("Job result payload:")
-    debug(json.dumps(job.get("result"), indent=2))
+    debug(json.dumps(sanitize(job.get("result")), indent=2))
 
-    if job["state"] != "SUCCESS":
-        raise Exception(f"Job failed: {job}")
+    if job.get("state") != "SUCCESS":
+        raise Exception(
+            f"Job failed: "
+            f"{job.get('error') or job.get('state')}"
+        )
 
     return job
 
@@ -186,11 +309,12 @@ def run_job(method, params):
 #########################################
 
 def cleanup(signum=None, frame=None):
-    global unlocked
+    global relock_required
 
     lock_failed = False
 
     if getattr(cleanup, "ran", False):
+        info("[!] Cleanup already running")
         return
     cleanup.ran = True
 
@@ -199,7 +323,7 @@ def cleanup(signum=None, frame=None):
     else:
         info("[*] Shutdown initiated")
 
-    if unlocked:
+    if relock_required:
         info("[*] Reconnecting to TrueNAS...")
 
         try:
@@ -212,14 +336,24 @@ def cleanup(signum=None, frame=None):
             try:
                 info("[*] Relocking dataset...")
 
-                run_job(
-                    "pool.dataset.lock",
-                    [DATASET, {"force_umount": False}]
-                )
+                try:
+                    run_job(
+                        "pool.dataset.lock",
+                        [
+                            DATASET,
+                            {
+                                "force_umount": False
+                            }
+                        ]
+                    )
+
+                except Exception as e:
+                    if "already locked" not in str(e).lower():
+                        raise
 
                 ds = ws_call("pool.dataset.get_instance", [DATASET])
 
-                if not ds.get("locked"):
+                if ds.get("locked") is False:
                     raise Exception("Dataset still reports unlocked")
 
                 info("[+] Dataset locked")
@@ -228,8 +362,10 @@ def cleanup(signum=None, frame=None):
                 info(f"[!] Failed to relock: {e}")
                 lock_failed = True
 
-    disconnect()
-    sys.exit(1 if lock_failed else 0)
+    try:
+        disconnect()
+    finally:
+        sys.exit(1 if lock_failed else 0)
 
 signal.signal(signal.SIGINT, cleanup)
 signal.signal(signal.SIGTERM, cleanup)
@@ -245,16 +381,22 @@ try:
 
     ds = ws_call("pool.dataset.get_instance", [DATASET])
 
-    debug(f"Dataset info: {json.dumps(ds, indent=2)}")
+    debug(
+        f"Dataset info: "
+        f"{json.dumps(sanitize(ds), indent=2)}"
+    )
 
     if not ds.get("locked"):
         info("[+] Dataset already unlocked")
-        unlocked = True
+        relock_required = True
         disconnect()
 
     else:
         if not PASSPHRASE:
-            raise Exception("TN_PASSPHRASE is required")
+            raise Exception(
+                "A dataset passphrase is required via "
+                "TN_PASSPHRASE or TN_PASSPHRASE_FILE"
+            )
 
         info(f"[*] Unlocking dataset: {DATASET}")
 
@@ -277,10 +419,17 @@ try:
             raise Exception(f"Unlock failed: {failed}")
 
         ds = ws_call("pool.dataset.get_instance", [DATASET])
-        if ds.get("locked"):
+        if ds.get("locked") is not False:
             raise Exception("Dataset still locked after unlock")
 
-        unlocked = True
+        relock_required = True
+        unlock_options["datasets"][0]["passphrase"] = None
+        unlock_options = None
+        PASSPHRASE = None
+        job = None
+        result = None
+        failed = None
+
         info("[+] Dataset unlocked")
         disconnect()
 
@@ -299,4 +448,8 @@ try:
 
 except Exception as e:
     info(f"[!] Error: {e}")
-    cleanup()
+
+    try:
+        cleanup()
+    finally:
+        sys.exit(1)

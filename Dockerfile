@@ -1,14 +1,19 @@
 FROM python:3.11-slim
 
+ENV PYTHONUNBUFFERED=1
+
+LABEL org.opencontainers.image.title="TrueNAS Dataset Unlocker"
+LABEL org.opencontainers.image.description="Ephemeral encrypted dataset unlock utility"
+
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y git \
- && pip install --no-cache-dir \
-    git+https://github.com/truenas/api_client.git@TS-25.10.2.1 \
- && apt-get remove -y git \
- && apt-get autoremove -y \
- && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir websocket-client \
+ && useradd -r -u 10001 unlocker
 
-COPY unlocker.py /app/unlocker.py
+COPY --chown=unlocker:unlocker unlocker.py /app/unlocker.py
+
+RUN chmod 755 /app/unlocker.py
+
+USER unlocker
 
 ENTRYPOINT ["python", "/app/unlocker.py"]
