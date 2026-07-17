@@ -8,7 +8,7 @@ It connects directly to the TrueNAS middleware API over WebSocket and performs:
 * Dataset unlock via job-aware API calls
 * Automatic verification of unlock state
 * Optional timed keepalive session
-* Safe relock on shutdown (SIGINT/SIGTERM)
+* Safe relock on shutdown, timer expiration, or SIGINT/SIGTERM
 
 ---
 
@@ -42,31 +42,29 @@ It connects directly to the TrueNAS middleware API over WebSocket and performs:
 
 # How It Works
 
-1. Connects to:
+1. Connects to the TrueNAS WebSocket API.
 
-   ```
-   wss://<TN_HOST>/api/current
-   ```
+2. Authenticates.
 
-2. Authenticates using:
-
-   * API key OR
-   * Username/password
-
-3. Queries dataset state
+3. Determines whether the dataset is locked.
 
 4. If locked:
 
-   * Sends unlock request
-   * Waits for middleware job completion
-   * Verifies dataset is unlocked
+   * Unlocks the dataset.
+   * Waits for the middleware job to complete.
+   * Verifies the dataset is unlocked.
 
-5. Keeps container alive for configured duration
+5. Disconnects from the WebSocket API while the dataset remains unlocked.
 
-6. On shutdown (Ctrl+C or SIGTERM):
+6. Waits for the configured keepalive period.
 
-   * Relocks dataset
-   * Closes WebSocket connection
+7. Reconnects to TrueNAS.
+
+8. Authenticates again.
+
+9. Locks the dataset.
+
+10. Verifies the dataset is locked before exiting.
 
 ---
 
@@ -147,7 +145,35 @@ This will safely relock the dataset.
 * No hidden blocking calls
 * No silent job failures
 * Explicit dataset state verification
-* Safe relock on shutdown
+* Automatic relock on normal shutdown, SIGINT, or SIGTERM
+* Fresh reconnection before relocking (avoids stale WebSocket sessions)
+* Explicit verification after both unlock and relock operations
+* Non-zero exit status if relocking fails
+
+---
+
+# Shutdown Behavior
+
+When the program exits—whether because the keepalive timer expires, the container receives SIGTERM, or the user presses Ctrl+C—it will attempt to lock the configured dataset before exiting.
+
+This behavior is intentional and applies even if the dataset was already unlocked when the program started.
+
+The shutdown sequence is:
+
+1. Reconnect to the TrueNAS WebSocket API.
+2. Authenticate.
+3. Lock the dataset.
+4. Verify the dataset reports a locked state.
+5. Exit with an appropriate status code.
+
+---
+
+# Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Dataset successfully locked before exit |
+| 1 | Failed to reconnect or relock the dataset |
 
 ---
 

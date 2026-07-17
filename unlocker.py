@@ -59,11 +59,54 @@ msg_id = 1
 unlocked = False
 
 #########################################
+# CONNECTION HELPERS
+#########################################
+
+def connect():
+    global ws
+
+    debug("Opening websocket")
+
+    sslopt = None
+    if not VERIFY_SSL:
+        sslopt = {"cert_reqs": ssl.CERT_NONE}
+
+    try:
+        ws = create_connection(
+            f"wss://{HOST}/api/current",
+            sslopt=sslopt
+        )
+
+        if API_KEY:
+            ws_call("auth.login_with_api_key", [API_KEY])
+        else:
+            ws_call("auth.login", [USERNAME, PASSWORD])
+
+        debug("Authenticated")
+
+    except Exception:
+        disconnect()
+        raise
+
+def disconnect():
+    global ws
+
+    if ws:
+        try:
+            ws.close()
+        except Exception:
+            pass
+        ws = None
+
+#########################################
 # WS HELPERS
 #########################################
 
 def ws_call(method, params, timeout=30):
     global msg_id
+
+    if ws is None:
+        raise Exception("Not connected to TrueNAS")
 
     payload = {
         "jsonrpc": "2.0",
@@ -145,24 +188,48 @@ def run_job(method, params):
 def cleanup(signum=None, frame=None):
     global unlocked
 
+    lock_failed = False
+
     if getattr(cleanup, "ran", False):
         return
     cleanup.ran = True
 
-    info("\n[*] Shutdown signal received")
+    if signum is not None:
+        info("\n[*] Shutdown signal received")
+    else:
+        info("[*] Shutdown initiated")
 
-    if ws and unlocked:
+    if unlocked:
+        info("[*] Reconnecting to TrueNAS...")
+
         try:
-            info("[*] Relocking dataset...")
-            run_job("pool.dataset.lock", [DATASET])
-            info("[+] Dataset locked")
+            connect()
         except Exception as e:
-            info(f"[!] Failed to relock: {e}")
+            info(f"[!] Failed to reconnect: {e}")
+            lock_failed = True
 
-    if ws:
-        ws.close()
+        if not lock_failed:
+            try:
+                info("[*] Relocking dataset...")
 
-    sys.exit(0)
+                run_job(
+                    "pool.dataset.lock",
+                    [DATASET, {"force_umount": False}]
+                )
+
+                ds = ws_call("pool.dataset.get_instance", [DATASET])
+
+                if not ds.get("locked"):
+                    raise Exception("Dataset still reports unlocked")
+
+                info("[+] Dataset locked")
+
+            except Exception as e:
+                info(f"[!] Failed to relock: {e}")
+                lock_failed = True
+
+    disconnect()
+    sys.exit(1 if lock_failed else 0)
 
 signal.signal(signal.SIGINT, cleanup)
 signal.signal(signal.SIGTERM, cleanup)
@@ -173,19 +240,7 @@ signal.signal(signal.SIGTERM, cleanup)
 
 try:
     info("[*] Connecting to TrueNAS...")
-
-    sslopt = None
-    if not VERIFY_SSL:
-        sslopt = {"cert_reqs": ssl.CERT_NONE}
-
-    ws = create_connection(f"wss://{HOST}/api/current", sslopt=sslopt)
-
-    info("[*] Authenticating...")
-    if API_KEY:
-        ws_call("auth.login_with_api_key", [API_KEY])
-    else:
-        ws_call("auth.login", [USERNAME, PASSWORD])
-
+    connect()
     info("[+] Authenticated")
 
     ds = ws_call("pool.dataset.get_instance", [DATASET])
@@ -195,6 +250,8 @@ try:
     if not ds.get("locked"):
         info("[+] Dataset already unlocked")
         unlocked = True
+        disconnect()
+
     else:
         if not PASSPHRASE:
             raise Exception("TN_PASSPHRASE is required")
@@ -225,6 +282,7 @@ try:
 
         unlocked = True
         info("[+] Dataset unlocked")
+        disconnect()
 
     if KEEPALIVE == 0:
         info("[*] Running indefinitely (Ctrl+C to relock)")
