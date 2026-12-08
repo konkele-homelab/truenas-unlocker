@@ -4,10 +4,6 @@ on:
   workflow_dispatch:
 
   push:
-    branches:
-      - main
-      - dev
-
     tags:
       - "v*.*.*"
 
@@ -24,4 +20,3 @@ jobs:
     with:
       image_name: truenas-unlocker
       dockerfile: Dockerfile
-      runner: ci-build
